@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .bounds import check_control_and_pagination_bounds, check_filters, check_vector_metadata_bounds
 from .recall import Interrupts
 from .smoke import (
     VectorMismatch, check_absent, check_arn, check_contents, check_query, check_status, check_vectors,
@@ -323,6 +324,9 @@ def bounds(nodes, bucket, report, _restart_dir, interrupts=None):
             report[str(dimension)]["top_k"] = {"1": 200, "10000": 200, "0": 400, "10001": 400}
             if dimension == 1:
                 report["tied_top_k"] = check_ties(client, target, args)
+    check_filters(client, bucket, report, temporary_index, interrupts=interrupts)
+    check_vector_metadata_bounds(client, bucket, report, temporary_index, interrupts=interrupts)
+    check_control_and_pagination_bounds(client, bucket, report, temporary_index, interrupts=interrupts)
 
 
 def race(nodes, bucket, report, _restart_dir, interrupts=None):

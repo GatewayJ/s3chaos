@@ -45,10 +45,10 @@ class Trace:
     def tags(self, arn):
         require(self.take("ListTagsForResource", self.writer, arn=arn) == hashlib.sha256(b"").hexdigest())
 
-    def create(self, resource, dimension, *, recall=None, **options):
+    def create(self, resource, dimension, *, recall=None, metric="euclidean", **options):
         target = dict(vectorBucketName=self.bucket, indexName=resource["index"])
         config = (dict(dimension=dimension, dataType="float32", distanceMetric=recall) if recall else
-                  dict(dataType="float32", distanceMetric="euclidean", dimension=dimension))
+                  dict(dataType="float32", distanceMetric=metric, dimension=dimension))
         rid = None
         if not recall:
             rid = resource["create"]["request_id"]
@@ -130,6 +130,207 @@ def recall_receipts(data, history):
     require(not t.pending)
 
 
+def _bounds_extended(t, check, node):
+    from .bounds import (
+        FILTER_POSITIVE_CASES, FILTER_REJECTED_CASES, FILTER_ROWS, MAX_FILTERABLE_METADATA_BYTES,
+        MAX_FILTERABLE_STRING_BYTES, MAX_METADATA_KEYS, MAX_SEARCH_FIELDS, MAX_TAGS, MAX_TOTAL_METADATA_BYTES,
+        NON_FINITE_FLOATS, NON_FINITE_WIRE, SEARCH_FIELD_CONFIGS, combined_metadata, sized_filterable_metadata,
+    )
+
+    resources = check["resources"]
+    require(len(resources) == 8)
+
+    # 1. Filter operators, precision, types, constraint limit and rejections.
+    target, arn = t.create(resources[2], 2, metadataConfiguration={"nonFilterableMetadataKeys": ["private"]})
+    t.put(target, list(FILTER_ROWS))
+    t.scan(node, target, [r["key"] for r in FILTER_ROWS], check["filters"]["integrity"])
+    q_filter = dict(indexArn=arn, topK=len(FILTER_ROWS), queryVector={"float32": [0.0, 0.0]},
+                    returnDistance=True, returnMetadata=True)
+    for _, predicate, _ in FILTER_POSITIVE_CASES:
+        t.call("QueryVectors", node, dict(q_filter, filter=predicate))
+    for _, predicate in FILTER_REJECTED_CASES:
+        t.call("QueryVectors", node, dict(q_filter, filter=predicate), 400)
+    t.cleanup(target, arn)
+
+    # 2. Cosine zero-vector and non-finite float rejections.
+    target, arn = t.create(resources[3], 2, metric="cosine")
+    unit = vector("unit", [1.0, 0.0], "cosine")
+    t.put(target, [unit])
+    t.call("PutVectors", node, dict(target, vectors=[vector("zero", [0.0, 0.0], "zero")]), 400)
+    t.call("QueryVectors", node, dict(indexArn=arn, topK=1, queryVector={"float32": [0.0, 0.0]}), 400)
+    for label, _ in NON_FINITE_FLOATS:
+        wire = NON_FINITE_WIRE[label]
+        t.call("PutVectors", node, dict(target, vectors=[{"key": f"bad-{label}", "data": {"float32": [wire, 1.0]}}]), 400)
+        t.call("QueryVectors", node, dict(indexArn=arn, topK=1, queryVector={"float32": [wire, 1.0]}), 400)
+    t.scan(node, target, ["unit"], check["vector_metadata_bounds"]["cosine"]["integrity"])
+    t.cleanup(target, arn)
+
+    # 3. Euclidean zero-vector, atomic duplicate-key rejection and metadata hard limits.
+    target, arn = t.create(resources[4], 2, metadataConfiguration={"nonFilterableMetadataKeys": ["private"]})
+    zero_row = vector("zero", [0.0, 0.0], "zero")
+    base_row = vector("base", [1.0, 0.0], "base")
+    t.put(target, [zero_row, base_row])
+    t.call("QueryVectors", node, dict(indexArn=arn, topK=1, queryVector={"float32": [0.0, 0.0]},
+                                      returnDistance=True, returnMetadata=True))
+    dup_batch = [vector("base", [2.0, 0.0], "mutated"),
+                 vector("dup", [3.0, 0.0], "first"),
+                 vector("dup", [4.0, 0.0], "second")]
+    t.call("PutVectors", node, dict(target, vectors=dup_batch), 400)
+    t.scan(node, target, ["zero", "base"], check["vector_metadata_bounds"]["euclidean"]["after_duplicate"])
+    t.get(node, target, ["dup"])
+
+    fifty = {f"k{i:02d}": i for i in range(MAX_METADATA_KEYS)}
+    fifty_row = {"key": "meta-50", "data": {"float32": [2.0, 0.0]}, "metadata": fifty}
+    t.put(target, [fifty_row])
+    t.get(node, target, ["meta-50"])
+    t.call("PutVectors", node, dict(target, vectors=[
+        {"key": "meta-51", "data": {"float32": [2.0, 0.0]}, "metadata": fifty | {"extra": 50}}]), 400)
+
+    str_ok = {"key": "meta-str-2048", "data": {"float32": [3.0, 0.0]},
+              "metadata": {"text": "s" * MAX_FILTERABLE_STRING_BYTES}}
+    t.put(target, [str_ok])
+    t.get(node, target, ["meta-str-2048"])
+    t.call("PutVectors", node, dict(target, vectors=[
+        {"key": "meta-str-2049", "data": {"float32": [3.0, 0.0]},
+         "metadata": {"text": "s" * (MAX_FILTERABLE_STRING_BYTES + 1)}}]), 400)
+    t.call("PutVectors", node, dict(target, vectors=[
+        {"key": "meta-list-2049", "data": {"float32": [3.0, 0.0]},
+         "metadata": {"items": ["s" * (MAX_FILTERABLE_STRING_BYTES + 1)]}}]), 400)
+
+    filt_ok = {"key": "meta-filt-40960", "data": {"float32": [4.0, 0.0]},
+               "metadata": sized_filterable_metadata(MAX_FILTERABLE_METADATA_BYTES)}
+    t.put(target, [filt_ok])
+    t.get(node, target, ["meta-filt-40960"])
+    t.call("PutVectors", node, dict(target, vectors=[
+        {"key": "meta-filt-40961", "data": {"float32": [4.0, 0.0]},
+         "metadata": sized_filterable_metadata(MAX_FILTERABLE_METADATA_BYTES + 1)}]), 400)
+
+    total_ok = {"key": "meta-total-102400", "data": {"float32": [5.0, 0.0]},
+                "metadata": combined_metadata(MAX_TOTAL_METADATA_BYTES)}
+    t.put(target, [total_ok])
+    t.get(node, target, ["meta-total-102400"])
+    t.call("PutVectors", node, dict(target, vectors=[
+        {"key": "meta-total-102401", "data": {"float32": [5.0, 0.0]},
+         "metadata": combined_metadata(MAX_TOTAL_METADATA_BYTES + 1)}]), 400)
+
+    for label, bad_meta in (
+        ("filterable_nested_object", {"nested": {"a": 1}}),
+        ("filterable_null", {"null_field": None}),
+        ("filterable_nested_list", {"nested_arr": [[1]]}),
+    ):
+        t.call("PutVectors", node, dict(target, vectors=[
+            {"key": f"bad-{label}", "data": {"float32": [6.0, 0.0]}, "metadata": bad_meta}]), 400)
+
+    non_filt_rows = [
+        {"key": "nonfilt-nested", "data": {"float32": [6.0, 0.0]},
+         "metadata": {"private": {"nested": [None, {"deep": "x" * (MAX_FILTERABLE_STRING_BYTES + 1)}]}}},
+        {"key": "nonfilt-null", "data": {"float32": [7.0, 0.0]}, "metadata": {"private": None}},
+    ]
+    t.put(target, non_filt_rows)
+    t.get(node, target, ["nonfilt-nested", "nonfilt-null"])
+    empty_row = {"key": "meta-empty", "data": {"float32": [8.0, 0.0]}, "metadata": {}}
+    omitted_row = {"key": "meta-omitted", "data": {"float32": [9.0, 0.0]}}
+    t.put(target, [empty_row, omitted_row])
+    t.get(node, target, ["meta-empty", "meta-omitted"])
+    empty_check = check["vector_metadata_bounds"]["metadata"]["empty_vs_omitted"]
+    require(positive_int(empty_check["list_pages"]) and empty_check["list_pages"] <= 8)
+    t.pages("ListVectors", node, dict(target, maxResults=500, returnData=True, returnMetadata=True),
+            empty_check["list_pages"])
+    t.cleanup(target, arn)
+
+    # 4. UpdateMetadataConfiguration, tag, pagination negative bounds and ARN addressing rules.
+    prefix = resources[5]["index"][:-1]
+    require(prefix.startswith("s3chaos-b-") and [r["index"] for r in resources[5:8]] == [prefix + k for k in "abc"])
+    target_a, arn_a = t.create(resources[5], 2,
+                               metadataConfiguration={"textSearchConfigurations": list(SEARCH_FIELD_CONFIGS)})
+    target_b, arn_b = t.create(resources[6], 2)
+    target_c, arn_c = t.create(resources[7], 2)
+    region = arn_a.split(":")[3]
+    other_region = "us-west-2" if region != "us-west-2" else "eu-west-1"
+    bucket_arn = f"arn:aws:s3vectors:{region}::bucket/{t.bucket}"
+
+    t.call("ListIndexes", node, dict(vectorBucketName=t.bucket, vectorBucketArn=bucket_arn), 400)
+    t.call("CreateIndex", node, dict(vectorBucketName=t.bucket, vectorBucketArn=bucket_arn,
+                                     indexName=prefix + "conflict", dataType="float32",
+                                     dimension=2, distanceMetric="euclidean"), 400)
+    t.call("GetIndex", node, dict(indexArn=arn_a, indexName=target_a["indexName"]), 400)
+    t.call("GetIndex", node, dict(indexArn=arn_a, vectorBucketName=t.bucket), 400)
+    t.call("GetIndex", node, dict(indexArn=f"arn:aws:s3vectors:{other_region}::bucket/{t.bucket}/index/{target_a['indexName']}"), 400)
+    t.call("GetIndex", node, dict(indexArn=f"arn:aws:s3vectors:{region}:123456789012:bucket/{t.bucket}/index/{target_a['indexName']}"), 400)
+    t.call("GetIndex", node, dict(indexArn=f"arn:aws:s3:{region}::bucket/{t.bucket}/index/{target_a['indexName']}"), 400)
+    t.call("GetIndex", node, dict(indexArn=bucket_arn), 400)
+    t.call("GetIndex", node, dict(indexArn=arn_a + "/extra"), 400)
+
+    for payload in (
+        {"add": {"textSearchConfigurations": []}},
+        {"delete": {"textSearchConfigurations": []}},
+        {},
+        {"add": {"textSearchConfigurations": [{"metadataKey": "x"}]},
+         "delete": {"textSearchConfigurations": [{"metadataKey": "s0"}]}},
+        {"add": {"textSearchConfigurations": [{"metadataKey": "dup"}, {"metadataKey": "dup"}]}},
+        {"delete": {"textSearchConfigurations": [{"metadataKey": "s0"}, {"metadataKey": "s0"}]}},
+        {"add": {"textSearchConfigurations": [{"metadataKey": "extra", "status": "ACTIVE"}]}},
+        {"add": {"textSearchConfigurations": [{"metadataKey": "extra", "language": "xx"}]}},
+        {"add": {"textSearchConfigurations": [{"metadataKey": f"t{i}"} for i in range(MAX_SEARCH_FIELDS + 1)]}},
+        {"add": {"textSearchConfigurations": [{"metadataKey": "s10"}]}},
+        {"add": {"textSearchConfigurations": [{"metadataKey": "s0"}]}},
+        {"delete": {"textSearchConfigurations": [{"metadataKey": "absent"}]}},
+    ):
+        t.call("UpdateMetadataConfiguration", node, dict(target_a, **payload), 400)
+    t.call("GetIndex", node, target_a)
+
+    t.tags(arn_a)
+    for bad_tags in (
+        {f"t{i:02d}": "v" for i in range(MAX_TAGS + 1)},
+        {f"t{i:02d}": "v" for i in range(MAX_TAGS)},
+        {"": "v"},
+        {"k" * 129: "v"},
+        {"valid": "v" * 257},
+        {"bad!key": "v"},
+    ):
+        require(t.take("TagResource", node, 400, arn=arn_a) == digest(tags=bad_tags))
+    t.tags(arn_a)
+
+    page_rows = [vector(f"p-{i:03d}", [float(i), 0.0], "page") for i in range(101)]
+    t.put(target_a, page_rows)
+    q_params = dict(target_a, topK=101, queryVector={"float32": [0.0, 0.0]},
+                    filter={"group": {"$eq": "page"}}, returnDistance=True, returnMetadata=True)
+    l_params = dict(target_a, maxResults=1, returnData=True, returnMetadata=True)
+    q_first = digest(**q_params)
+    t.call("QueryVectors", node, q_params)
+    t.call("ListVectors", node, l_params)
+    idx_first = digest(vectorBucketName=t.bucket, prefix=prefix, maxResults=1)
+    t.call("ListIndexes", node, dict(vectorBucketName=t.bucket, prefix=prefix, maxResults=1))
+    idx_second = t.take("ListIndexes", node)
+    require(idx_second != idx_first)
+
+    q_tampered = t.take("QueryVectors", node, 400)
+    t.call("QueryVectors", node, dict(q_params, nextToken="forged.token"), 400)
+    t.take("ListVectors", node, 400)
+    t.take("ListIndexes", node, 400)
+    q_cross = t.take("QueryVectors", node, 400)
+    t.take("ListVectors", node, 400)
+    t.take("ListVectors", node, 400)
+    t.take("ListIndexes", node, 400)
+    q_filter_drift = t.take("QueryVectors", node, 400)
+    q_vector_drift = t.take("QueryVectors", node, 400)
+    q_resumed = t.take("QueryVectors", node)
+    require(len({q_first, q_tampered, q_cross, q_filter_drift, q_vector_drift, q_resumed}) == 6)
+
+    for bad_params in (
+        {"segmentCount": 2, "segmentIndex": 2},
+        {"segmentCount": 2},
+        {"segmentCount": 17, "segmentIndex": 0},
+        {"maxResults": 1001},
+        {"maxResults": 0},
+    ):
+        t.call("ListVectors", node, dict(target_a, **bad_params), 400)
+
+    t.cleanup(target_c, arn_c)
+    t.cleanup(target_b, arn_b)
+    t.cleanup(target_a, arn_a)
+
+
 def bounds(t, check, nodes):
     node = nodes[0]
     rejected = set()
@@ -146,7 +347,9 @@ def bounds(t, check, nodes):
             require(entry["index"].startswith("s3chaos-invalid-") and missing == digest(**target) and create == digest(
                 **target, tags=entry["ownership_tag"], dataType=kind, dimension=dimension, distanceMetric="euclidean"))
     require(len(rejected) == 6)
-    for dim, resource in zip((1, 4096), check["resources"], strict=True):
+    extended = "filters" in check
+    dim_resources = check["resources"][:2] if extended else check["resources"]
+    for dim, resource in zip((1, 4096), dim_resources, strict=True):
         target, arn = t.create(resource, dim)
         row = vector("one", [1.0]*dim, "sample")
         t.put(target, [row])
@@ -164,6 +367,8 @@ def bounds(t, check, nodes):
             t.put(target, [vector(key, [1.0], "tied") for key in ("é", "z", "a")])
             t.call("QueryVectors", node, dict(query, topK=2, filter={"group": {"$eq": "tied"}}))
         t.cleanup(target, arn)
+    if extended:
+        _bounds_extended(t, check, node)
 
 
 def pagination(t, check, nodes):

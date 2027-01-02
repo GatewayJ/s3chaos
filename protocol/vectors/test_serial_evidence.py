@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -13,10 +14,26 @@ from urllib.parse import quote
 
 from protocol import qualification as audit
 from . import qualification, recall
+from .test_bounds import bounds_client
 from .test_qualification import match, pager
 from .test_recall import recall_client
 from .test_smoke import NotFoundException, ValidationException, client_with_index, client_with_vectors, ok
 from .text_search import FIELD
+
+
+def _wire_encode(value):
+    if isinstance(value, dict):
+        return {k: _wire_encode(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_wire_encode(v) for v in value]
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if value == float("inf"):
+            return "Infinity"
+        if value == float("-inf"):
+            return "-Infinity"
+    return value
 
 
 class Recorded:
@@ -31,11 +48,19 @@ class Recorded:
     def __getattr__(self, name):
         def call(**params):
             op = "".join(w.title() for w in name.split("_"))
-            tag = name == "list_tags_for_resource"
+            tag_get = name == "list_tags_for_resource"
+            tag_post = name == "tag_resource"
             pos = len(self.history)
-            body = b"" if tag else json.dumps(params).encode()
-            entry = dict(operation=op, node=self.meta.endpoint_url, method="GET" if tag else "POST",
-                         path="/tags/" + quote(params["resourceArn"], safe="") if tag else "/" + op,
+            if tag_get:
+                body = b""
+                method, path = "GET", "/tags/" + quote(params["resourceArn"], safe="")
+            elif tag_post:
+                body = json.dumps(_wire_encode({k: v for k, v in params.items() if k != "resourceArn"})).encode()
+                method, path = "POST", "/tags/" + quote(params["resourceArn"], safe="")
+            else:
+                body = json.dumps(_wire_encode(params)).encode()
+                method, path = "POST", "/" + op
+            entry = dict(operation=op, node=self.meta.endpoint_url, method=method, path=path,
                          body_sha256=hashlib.sha256(body).hexdigest(), request_id=str(pos), retries=0,
                          outcome="acknowledged", http_status=200, start_ns=2*pos+1, end_ns=2*pos+2)
             self.history.append(entry)
@@ -151,7 +176,12 @@ def archive(case):
     if case == "s3-vectors-recall":
         client = Recorded(recall_client(), 0)
         return dict(recall.run(client, "bucket"), requests=client.history)
-    backend = paging_backend() if case == "vectors-pages" else vectors_backend()
+    if case == "vectors-pages":
+        backend = paging_backend()
+    elif case == "vectors-bounds":
+        backend = bounds_client()
+    else:
+        backend = vectors_backend()
     nodes = [Recorded(backend, i) for i in range(4 if case != "vectors-bounds" else 1)]
     with patch.object(qualification, "observe_requests", side_effect=lambda n, h: setattr(n, "history", h)), \
             patch("protocol.vectors.text_search.time.sleep"):
@@ -246,3 +276,25 @@ class SerialEvidenceTests(unittest.TestCase):
         broken = deepcopy(self.reports["vectors-bounds"])
         broken["checks"]["bounds"]["invalid_indexes"]["float64"]["index"] += "-changed"
         self.assertEqual(self.verdict("vectors-bounds", broken), "incomplete")
+
+    def test_extended_bounds_evidence_rejects_tampered_sections_and_receipts(self):
+        for mutator in (
+            lambda r: r["checks"]["bounds"]["filters"]["positive"].__setitem__("i64_exact_eq", ["doc-i64-lo"]),
+            lambda r: r["checks"]["bounds"]["filters"]["rejected"].__setitem__("in_101", 200),
+            lambda r: r["checks"]["bounds"]["vector_metadata_bounds"]["cosine"].__setitem__("zero_put", 200),
+            lambda r: r["checks"]["bounds"]["vector_metadata_bounds"]["metadata"].__setitem__("keys_51", 200),
+            lambda r: r["checks"]["bounds"]["control_pagination_bounds"]["addressing"].__setitem__("cross_region_arn", 200),
+            lambda r: r["checks"]["bounds"]["control_pagination_bounds"]["metadata_config"].__setitem__("empty_add", 200),
+            lambda r: r["checks"]["bounds"]["control_pagination_bounds"]["tags"].__setitem__("empty_key", 200),
+            lambda r: r["checks"]["bounds"]["control_pagination_bounds"]["pagination"].__setitem__("tampered_query_token", 200),
+        ):
+            broken = deepcopy(self.reports["vectors-bounds"])
+            mutator(broken)
+            self.assertEqual(self.verdict("vectors-bounds", broken), "incomplete")
+
+        for op, status in (("TagResource", 400), ("UpdateMetadataConfiguration", 400), ("ListIndexes", 400)):
+            broken = deepcopy(self.reports["vectors-bounds"])
+            entry = next(r for r in broken["requests"] if r["operation"] == op and r["http_status"] == status)
+            entry["body_sha256"] = "0" * 64
+            with self.subTest(op=op, status=status):
+                self.assertEqual(self.verdict("vectors-bounds", broken), "incomplete")

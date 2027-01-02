@@ -189,12 +189,55 @@ def vector_case_complete(key, check, data, history, scheduled):
         return False
     if key == "vectors-bounds":
         expected = {"1": 200, "10000": 200, "0": 400, "10001": 400}
-        return (check["0"] == check["4097"] == check["float64"] == 400
-                and all(check[d]["top_k"] == expected and vector_counts(check[d], 1) for d in ("1", "4096"))
-                and calls["CreateIndex", 400] == 3 and calls["GetIndex", 404] == 5
-                and calls["QueryVectors", 400] == 6 and calls["QueryVectors", 200] == 5
-                and all(calls[op, 400] == 1 for op in ("PutVectors", "GetVectors", "DeleteVectors"))
-                and same_value(check["tied_top_k"], [{"key": k, "distance": 0.0} for k in ("a", "z")]))
+        base_ok = (check["0"] == check["4097"] == check["float64"] == 400
+                   and all(check[d]["top_k"] == expected and vector_counts(check[d], 1) for d in ("1", "4096"))
+                   and same_value(check["tied_top_k"], [{"key": k, "distance": 0.0} for k in ("a", "z")]))
+        if not base_ok:
+            return False
+        if "filters" not in check:
+            return (not scheduled and calls["CreateIndex", 400] == 3 and calls["GetIndex", 404] == 5
+                    and calls["QueryVectors", 400] == 6 and calls["QueryVectors", 200] == 5
+                    and all(calls[op, 400] == 1 for op in ("PutVectors", "GetVectors", "DeleteVectors")))
+        from .bounds import (
+            FILTER_POSITIVE_CASES, FILTER_REJECTED_CASES, FILTER_ROWS, MAX_SEARCH_FIELDS, NON_FINITE_FLOATS,
+        )
+        filters = check.get("filters", {})
+        vec_meta = check.get("vector_metadata_bounds", {})
+        ctrl = check.get("control_pagination_bounds", {})
+        cosine = vec_meta.get("cosine", {})
+        euclid = vec_meta.get("euclidean", {})
+        meta = vec_meta.get("metadata", {})
+        addr = ctrl.get("addressing", {})
+        mcfg = ctrl.get("metadata_config", {})
+        tags = ctrl.get("tags", {})
+        pg = ctrl.get("pagination", {})
+        return (vector_counts(filters.get("integrity", {}), len(FILTER_ROWS))
+                and filters.get("positive") == {k: list(v) for k, _, v in FILTER_POSITIVE_CASES}
+                and filters.get("rejected") == {k: 400 for k, _ in FILTER_REJECTED_CASES}
+                and cosine.get("zero_put") == cosine.get("zero_query") == 400
+                and cosine.get("non_finite_put") == {k: 400 for k, _ in NON_FINITE_FLOATS}
+                and cosine.get("non_finite_query") == {k: 400 for k, _ in NON_FINITE_FLOATS}
+                and vector_counts(cosine.get("integrity", {}), 1)
+                and same_value(euclid.get("zero_query"), [{"key": "zero", "distance": 0.0}])
+                and euclid.get("duplicate_batch_status") == 400
+                and vector_counts(euclid.get("after_duplicate", {}), 2)
+                and euclid.get("duplicate_absent") == 1
+                and all(meta.get(k) == 200 for k in ("keys_50", "string_2048", "filterable_40960",
+                                                     "total_102400", "non_filterable_complex"))
+                and all(meta.get(k) == 400 for k in ("keys_51", "string_2049", "list_string_2049",
+                                                     "filterable_40961", "total_102401",
+                                                     "filterable_nested_object", "filterable_null",
+                                                     "filterable_nested_list"))
+                and meta.get("empty_vs_omitted", {}).get("get_count") == 2
+                and meta.get("empty_vs_omitted", {}).get("list_count") == 10
+                and positive_int(meta.get("empty_vs_omitted", {}).get("list_pages"))
+                and len(addr) == 9 and all(v == 400 for v in addr.values())
+                and mcfg.get("preserved_count") == MAX_SEARCH_FIELDS
+                and sum(1 for k, v in mcfg.items() if k != "preserved_count" and v == 400) == 12
+                and len(tags) == 6 and all(v == 400 for v in tags.values())
+                and pg.get("list_indexes_changed_max_results") == pg.get("genuine_query_resumed") == 200
+                and sum(1 for k, v in pg.items()
+                        if k not in ("list_indexes_changed_max_results", "genuine_query_resumed") and v == 400) == 15)
     if key == "vectors-race":
         return vector_race_complete(check, endpoints, data["bucket"], history, scheduled)
     nodes = check["nodes"]

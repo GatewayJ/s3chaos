@@ -8,8 +8,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from .qualification import check_ranking, check_ties, pages, pagination, race, restart_checkpoint, temporary_index
+from .qualification import bounds, check_ranking, check_ties, pages, pagination, race, restart_checkpoint, temporary_index
 from .smoke import VectorMismatch, check_vectors, vector
+from .test_bounds import bounds_client
 from .test_smoke import ValidationException, client_with_index, client_with_vectors, ok
 from .text_search import FIELD, check_results, field_status, record, text_lifecycle, wait_active
 
@@ -331,3 +332,16 @@ class VectorQualificationTests(unittest.TestCase):
                     race([client], "bucket", report, None)
                     self.assertNotIn("inconclusive", report)
                     self.assertEqual(report["after_replay"]["list_count"], 1)
+
+    def test_bounds_covers_filters_metadata_and_control_boundaries_with_full_cleanup(self):
+        client = bounds_client()
+        report = {}
+        with redirect_stderr(io.StringIO()):
+            bounds([client], "bucket", report, None)
+        self.assertEqual((report["0"], report["4097"], report["float64"]), (400, 400, 400))
+        self.assertEqual(len(report["resources"]), 8)
+        self.assertTrue(all(item["cleanup"] == "passed" for item in report["resources"]))
+        self.assertEqual(len(report["filters"]["positive"]), 26)
+        self.assertEqual(len(report["filters"]["rejected"]), 16)
+        self.assertEqual(report["vector_metadata_bounds"]["euclidean"]["duplicate_batch_status"], 400)
+        self.assertEqual(report["control_pagination_bounds"]["pagination"]["genuine_query_resumed"], 200)
