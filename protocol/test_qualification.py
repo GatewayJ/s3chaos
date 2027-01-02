@@ -331,6 +331,16 @@ time.sleep(5)
             del os.environ["RUSTFS_BINARY"]
             self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
 
+    def test_private_inverted_index_generates_its_own_credentials(self):
+        case = self.cases["vectors-inverted-index"]
+        self.assertEqual(case["env"], ["RUSTFS_BINARY"])
+        with patch.dict(os.environ, {"RUSTFS_BINARY": sys.executable}, clear=True):
+            self.assertEqual(q.prerequisites(case), [])
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.vectors.inverted_index", "--binary", sys.executable])
+            del os.environ["RUSTFS_BINARY"]
+            self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
+
     def test_browser_and_external_clients_have_isolated_workers(self):
         for key, module, nodes in (("s3-browser-cors", "browser", 1), ("s3-interoperability", "interoperability", 4)):
             case = self.cases[key]

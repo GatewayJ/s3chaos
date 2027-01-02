@@ -17,7 +17,8 @@ python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall prot
   protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence \
   protocol.vectors.test_activity protocol.vectors.test_faults protocol.vectors.test_recovery protocol.vectors.test_storage \
   protocol.vectors.test_interruptions protocol.vectors.test_quota_rankings protocol.vectors.test_accounts \
-  protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild protocol.vectors.test_index_release
+  protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild protocol.vectors.test_index_release \
+  protocol.vectors.test_inverted_index
 ```
 
 | Selection | Operation and pass criteria | Capacity and time to allow |
@@ -543,6 +544,45 @@ file type and execution plan, including a positive count of loaded index parts. 
 the committed catalog version or exclude every fallback. `checks.physical-reclamation` records whether
 the old bucket was removed before teardown. Low recall, missing index evidence, abnormal process exits
 and a retained old bucket fail the run after independent checks have collected their evidence.
+
+## Persisted full-text inverted indexes
+
+```bash
+python -m protocol.vectors.inverted_index --binary "$RUSTFS_BINARY" > vectors-inverted-index.json
+```
+
+`vectors-inverted-index` starts a private loopback RustFS process over four temporary directories across six phases
+to verify persisted full-text inverted index gating, multilingual analyzers, compaction coverage, configuration
+versioning and fail-closed corruption handling.
+
+1. **Activation gating (`flags-off` and `write-only`)**: Creates an `ENHANCED` index with four searchable fields
+   covering the standard analyzer (`raw`, non-filterable), English (`en_body`), German (`de_body`) and Japanese
+   (`ja_body`). Writes seed rows including string arrays, null/numeric/boolean/empty metadata shapes, a 255-byte
+   token and a 256-byte token. Verifies zero `.rfts` artifacts exist on all four disks both with both flags off and
+   with only `RUSTFS_S3VECTORS_INVERTED_INDEX_WRITE=true` (without
+   `RUSTFS_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED=true`), while BM25 and hybrid RRF queries match exact reference
+   scores (`scan` path) and the 256-byte token is excluded (`RemoveLongFilter::limit(256)`).
+2. **Partial coverage and deletion-vector rebuild (`activated`)**: Restarts with both
+   `RUSTFS_S3VECTORS_INVERTED_INDEX_WRITE=true` and `RUSTFS_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED=true`. Writes a
+   post-rollout batch and verifies `_indices/<uuid>/inverted.rfts` artifacts appear on all four disks with `RFSVINV1`
+   magic, valid 32-byte SHA-256 footers and matching fragment headers while legacy fragments remain uncovered
+   (`partial` path). Deletes and overwrites rows in the covered fragment and confirms the covered fragment's `.rfts`
+   artifacts rebuild with new UUIDs and non-null deletion metadata.
+3. **Compaction and field lifecycle (`compact`)**: Enables periodic maintenance and waits for compaction to merge
+   pre-rollout and covered fragments into clean full `inverted` coverage over all live rows. Removes `de_body`,
+   verifies HTTP 400 on queries against the removed field while preserving metadata and reusing untouched field
+   artifacts, then re-adds `de_body` and confirms `field_config_version` strictly advances with fresh artifact UUIDs.
+4. **Fail-closed corruption and recovery (`tampered` and `restored`)**: Stops the server, flips one bit inside the
+   inline `RFSVINV1` payload of a live referenced `en_body` `.rfts` file across all four disks while preserving the
+   XL2 envelope and metadata CRC, and restarts. Verifies `GetVectors`, `ListVectors` and pure vector `QueryVectors`
+   still succeed (HTTP 200), while full-text and hybrid `QueryVectors` referencing `en_body` fail closed with HTTP
+   500 (`InternalServerException`) rather than silently falling back to `scan`. Restores the backed-up bytes,
+   restarts, confirms text and hybrid search recovery, and removes all temporary resources.
+
+RustFS exports `rustfs_vector_query_text_total`, `rustfs_vector_query_text_rows_scanned_total` and
+`rustfs_vector_query_text_fragments_total` over OTLP (`RUSTFS_OBS_METRIC_ENDPOINT`) rather than a loopback HTTP
+scrape endpoint; this case relies on deterministic four-disk `RFSVINV1` inventories, manifest references, exact
+BM25/RRF replay and fail-closed corruption receipts for offline verification.
 
 ## Bilingual full-text and hybrid search quality
 

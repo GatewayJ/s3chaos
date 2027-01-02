@@ -100,6 +100,8 @@ class PrivateServer:
         if not self.report["processes"]:
             return
         last = self.report["processes"][-1]
+        if "returncode" in last:
+            return
         require(self.process.poll() is None, "Private RustFS exited before the requested stop")
         since = time.time_ns()
         if last["phase"] == "initial":
