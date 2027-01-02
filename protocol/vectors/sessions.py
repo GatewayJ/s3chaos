@@ -23,17 +23,19 @@ QUERY = dict(topK=2, queryVector={"float32": [0.0, 0.0]}, returnDistance=True)
 SCOPE = ["QueryVectors", "GetVectors", "ListVectors"]
 
 
-def session_request(name, arn, actions, tag=None):
-    grant = dict(Effect="Allow", Action=["s3vectors:" + v for v in actions], Resource=arn)
-    if tag:
-        grant["Condition"] = {"StringEquals": {"aws:ResourceTag/project": tag}}
-    document = dict(Version="2012-10-17", Statement=[grant])
+def session_request(name, arn, actions, tag=None, *, statements=None):
+    if statements is None:
+        grant = dict(Effect="Allow", Action=["s3vectors:" + v for v in actions], Resource=arn)
+        if tag:
+            grant["Condition"] = {"StringEquals": {"aws:ResourceTag/project": tag}}
+        statements = [grant]
+    document = dict(Version="2012-10-17", Statement=statements)
     return dict(RoleArn="arn:aws:iam::000000000000:role/s3chaos-vectors", RoleSessionName="vectors-" + name,
                 DurationSeconds=900, Policy=json.dumps(document, separators=(",", ":")))
 
 
-def bind(a, stack, node, name, arn, actions, tag=None):
-    args = session_request(name, arn, actions, tag)
+def bind(a, stack, node, name, arn, actions, tag=None, *, statements=None):
+    args = session_request(name, arn, actions, tag, statements=statements)
     origin = a.endpoints[node]
     body = urlencode(dict(Action="AssumeRole", Version="2011-06-15", **args))
     expected = dict(node=origin, operation="AssumeRole", method="POST", path="/",
@@ -112,6 +114,55 @@ def permissions(a, target, index, other, parent):
     second = a.call("same-session", "read", "ListVectors", listing, resume="read-page")
     check_vectors("ListVectors", page["vectors"] + second["vectors"], EXPECTED)
     snapshot(a, "other-reader", target, EXPECTED, list(EXPECTED), ("second",))
+    # ListVectors with returnData=True or returnMetadata=True requires s3vectors:GetVectors.
+    keys_only = a.call("list-keys-only", "listonly", "ListVectors",
+                       dict(target, returnData=False, returnMetadata=False))["vectors"]
+    require(sorted(row["key"] for row in keys_only) == sorted(EXPECTED)
+            and all("data" not in row and "metadata" not in row for row in keys_only),
+            "ListVectors-only session returned unexpected keys or protected fields")
+    a.call("list-denied-data", "listonly", "ListVectors", dict(target, returnData=True, returnMetadata=False), 403)
+    a.call("list-denied-meta", "listonly", "ListVectors", dict(target, returnData=False, returnMetadata=True), 403)
+    a.call("list-denied-both", "listonly", "ListVectors", dict(target, returnData=True, returnMetadata=True), 403)
+
+
+def create_abac(a, parent, bucket):
+    bucket_arn = bucket["arn"]
+    owner_tag = bucket["ownership_tag"]["s3chaos-owner"]
+    base = dict(parent, dataType="float32", dimension=2, distanceMetric="euclidean")
+    # CreateIndex with tags requires s3vectors:TagResource in addition to s3vectors:CreateIndex.
+    a.call("create-missing-tag-perm", "creator-notags", "CreateIndex",
+           dict(base, indexName="no-tag-perm", tags={"project": "search", "s3chaos-owner": owner_tag}), 403)
+    a.call("absent-missing-tag-perm", 0, "GetIndex", dict(parent, indexName="no-tag-perm"), 404)
+    # Enforce s3vectors:VectorBucketTag/*, aws:RequestTag/* and aws:TagKeys on CreateIndex.
+    a.call("bucket-dept-other", 0, "TagResource", dict(resourceArn=bucket_arn, tags={"dept": "other"}))
+    a.call("create-wrong-bucket-tag", "creator-abac", "CreateIndex",
+           dict(base, indexName="abac-ok", tags={"project": "search", "s3chaos-owner": owner_tag}), 403)
+    a.call("bucket-dept-eng", 1, "TagResource", dict(resourceArn=bucket_arn, tags={"dept": "eng"}))
+    a.call("create-wrong-req-tag", "creator-abac", "CreateIndex",
+           dict(base, indexName="abac-bad-val", tags={"project": "other", "s3chaos-owner": owner_tag}), 403)
+    a.call("create-extra-tag-key", "creator-abac", "CreateIndex",
+           dict(base, indexName="abac-bad-key",
+                tags={"project": "search", "extra": "1", "s3chaos-owner": owner_tag}), 403)
+    created = a.call("create-abac-ok", "creator-abac", "CreateIndex",
+                     dict(base, indexName="abac-ok", tags={"project": "search", "s3chaos-owner": owner_tag}))
+    expected_arn = bucket_arn + "/index/abac-ok"
+    require(created["indexArn"] == expected_arn, "ABAC CreateIndex returned unexpected ARN")
+    try:
+        tags = a.call("abac-ok-tags", "creator-abac", "ListTagsForResource", dict(resourceArn=expected_arn))["tags"]
+        require(tags == {"project": "search", "s3chaos-owner": owner_tag}, "ABAC CreateIndex lost request tags")
+        a.call("delete-abac-ok", "creator-abac", "DeleteIndex", dict(parent, indexName="abac-ok"))
+        a.call("absent-abac-ok", 2, "GetIndex", dict(parent, indexName="abac-ok"), 404)
+    except Exception:
+        if a.nodes is not None:
+            for cleanup in (lambda: a.nodes[0].delete_index(**dict(parent, indexName="abac-ok")),
+                            lambda: a.nodes[0].untag_resource(resourceArn=bucket_arn, tagKeys=["dept"])):
+                try:
+                    cleanup()
+                except Exception:
+                    pass
+        raise
+    a.call("bucket-dept-untag", 3, "UntagResource", dict(resourceArn=bucket_arn, tagKeys=["dept"]))
+    check_tags(a, "bucket-dept-cleaned", 0, bucket)
 
 
 def revoke(a, target, parent, index, other):
@@ -153,8 +204,9 @@ def revoke(a, target, parent, index, other):
 def exercise(a):
     parent = dict(vectorBucketName=a.name)
     target, other = dict(parent, indexName="records"), dict(parent, indexName="sibling")
-    with a.fixture(0), a.fixture(1, "records") as index, a.fixture(2, "sibling") as peer, ExitStack() as stack:
+    with a.fixture(0) as bucket, a.fixture(1, "records") as index, a.fixture(2, "sibling") as peer, ExitStack() as stack:
         arn = index["arn"]
+        index_pattern = bucket["arn"] + "/index/*"
         info = a.call("activate", 0, "UpdateMetadataConfiguration", dict(target, add={"textSearchConfigurations": FIELDS}))
         require(info["indexArn"] == arn, "Wrong search index")
         a.call("seed-peer", 1, "PutVectors", dict(other, vectors=[PEER]))
@@ -164,8 +216,25 @@ def exercise(a):
         bind(a, stack, 3, "write", arn, ["PutVectors"])
         bind(a, stack, 0, "second", arn, SCOPE)
         bind(a, stack, 1, "tagged", arn, ["QueryVectors"], "research")
+        bind(a, stack, 2, "listonly", arn, ["ListVectors"])
+        bind(a, stack, 3, "creator-notags", index_pattern, ["CreateIndex"])
+        bind(a, stack, 0, "creator-abac", index_pattern, [], statements=[
+            dict(Effect="Allow", Action=["s3vectors:CreateIndex"], Resource=index_pattern, Condition={
+                "StringEquals": {"aws:RequestTag/project": "search", "s3vectors:VectorBucketTag/dept": "eng"},
+                "ForAllValues:StringEquals": {"aws:TagKeys": ["project", "s3chaos-owner"]},
+                "Null": {"aws:TagKeys": "false"},
+            }),
+            dict(Effect="Allow", Action=["s3vectors:TagResource"], Resource=index_pattern, Condition={
+                "StringEquals": {"aws:RequestTag/project": "search"},
+                "ForAllValues:StringEquals": {"aws:TagKeys": ["project", "s3chaos-owner"]},
+                "Null": {"aws:TagKeys": "false"},
+            }),
+            dict(Effect="Allow", Action=["s3vectors:GetIndex", "s3vectors:DeleteIndex", "s3vectors:ListTagsForResource"],
+                 Resource=index_pattern),
+        ])
         a.call("authorized-write", "write", "PutVectors", dict(target, vectors=ROWS))
         permissions(a, target, index, other, parent)
+        create_abac(a, parent, bucket)
         revoke(a, target, parent, index, other)
         snapshot(a, "final", target, EXPECTED, list(EXPECTED))
         info = a.call("final-mode", 3, "GetIndex", target)["index"]

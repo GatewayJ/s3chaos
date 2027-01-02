@@ -122,6 +122,21 @@ def send(request):
     return AWSResponse(request.url, status, headers, Raw(content))
 
 
+def fake_gateway_probe(endpoint, method, path, headers, body=b"", *, stream_size=0):
+    if stream_size == recovery.OVERSIZED_BODY_BYTES:
+        return dict(http_status=400, content_type="application/json", error_type="ValidationException",
+                    request_id="gw-oversized", body_format="json", body_type="ValidationException",
+                    has_message=True, has_xml_error=False)
+    auth = headers.get("Authorization", "")
+    if "/s3/aws4_request" in auth:
+        return dict(http_status=403, content_type="application/xml", error_type=None,
+                    request_id="gw-s3-prec", body_format="xml", body_type=None,
+                    has_message=False, has_xml_error=True)
+    return dict(http_status=400, content_type="application/json", error_type="ValidationException",
+                request_id="gw-vec-" + ("hdr" if auth else "qry"), body_format="json",
+                body_type="ValidationException", has_message=True, has_xml_error=False)
+
+
 def archive():
     data = dict(case=recovery.CASE, status="failed", processes=[], binary_sha256="a"*64)
     sdk = boto3.Session(aws_access_key_id="fixture", aws_secret_access_key="fixture", region_name="us-east-1")
@@ -138,12 +153,18 @@ def archive():
         for operation in ("list_objects_v2", "get_object"):
             reply = dict(ResponseMetadata=dict(HTTPStatusCode=403, RequestId=operation), Error={"Code": "AccessDenied"})
             getattr(s3, operation).side_effect = ClientError(reply, operation)
+        s3.create_bucket.side_effect = lambda **kw: (_ for _ in ()).throw(ClientError(
+            dict(ResponseMetadata=dict(HTTPStatusCode=400, RequestId="create-" + kw["Bucket"][-6:]),
+                 Error={"Code": "InvalidBucketName"}), "CreateBucket"))
 
         def exercise(a):
             recovery.exercise(a, host)
             data["private_disks_removed"] = True
 
-        with patch.object(recovery, "control_data", controls), patch("fault.recovery_data.client", return_value=s3), \
+        with patch.object(recovery, "control_data", controls), \
+                patch.object(recovery, "_raw_http_probe", side_effect=fake_gateway_probe), \
+                patch.dict("os.environ", AWS_ACCESS_KEY_ID="rootak", AWS_SECRET_ACCESS_KEY="rootsecret"), \
+                patch("fault.recovery_data.client", return_value=s3), \
                 patch("boto3.client", side_effect=sdk.client), \
                 patch("botocore.httpsession.URLLib3Session.send", side_effect=send):
             activity.run([node], data, recovery.PREFIX, exercise, recovery.complete, count=1)
@@ -226,8 +247,93 @@ class RecoveryTests(unittest.TestCase):
             changed = deepcopy(report)
             changed["checks"]["restricted-access"]["result"]["requests"][-2][field] = value
             self.assertFalse(recovery.complete(changed))
-        for key in ("kms-write", "disabled-list", "term-cedar", "in-progress", "retry-encrypted", "after-identity-1"):
+        for key in ("kms-write", "disabled-list", "term-cedar", "in-progress", "retry-encrypted",
+                    "after-identity-1", "gateway-errors"):
             changed = deepcopy(report)
             del changed["checks"][key]
             self.assertFalse(recovery.complete(changed))
+        for probe_key, field, value in (
+            ("create_bucket_reserved", "error_code", "AccessDenied"),
+            ("create_bucket_physical", "http_status", 403),
+        ):
+            changed = deepcopy(report)
+            changed["checks"]["storage-isolation"]["result"]["probes"][probe_key][field] = value
+            self.assertFalse(recovery.complete(changed))
+        for probe_key, field, value in (
+            ("malformed_sigv4", "content_type", "application/xml"),
+            ("malformed_sigv4", "error_type", None),
+            ("oversized_payload", "http_status", 413),
+            ("oversized_payload", "error_type", "EntityTooLarge"),
+            ("oversized_payload", "body_type", None),
+            ("header_precedence_s3", "content_type", "application/json"),
+            ("header_precedence_s3", "error_type", "AccessDeniedException"),
+            ("header_precedence_s3", "has_xml_error", False),
+            ("query_scope_s3vectors", "body_format", "xml"),
+        ):
+            with self.subTest(probe=probe_key, field=field):
+                changed = deepcopy(report)
+                changed["checks"]["gateway-errors"]["result"]["probes"][probe_key][field] = value
+                self.assertFalse(recovery.complete(changed))
         self.assertFalse(recovery.complete(dict(report, private_disks_removed=False)))
+
+    def test_raw_http_probe_distinguishes_json_xml_and_oversized_responses(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 1024:
+                    body = json.dumps({"__type": "ValidationException", "message": "Request body exceeds 20 MiB"}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("x-amzn-errortype", "ValidationException")
+                    self.send_header("x-amz-request-id", "req-over")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if length:
+                    self.rfile.read(length)
+                if "/s3/aws4_request" in self.headers.get("Authorization", ""):
+                    body = b"<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>"
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("x-amz-request-id", "req-xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({"__type": "ValidationException", "message": "Missing header"}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("x-amzn-errortype", "ValidationException")
+                    self.send_header("x-amz-request-id", "req-json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{srv.server_address[1]}"
+            obs_json = recovery._raw_http_probe(endpoint, "POST", "/ListVectorBuckets",
+                                                {"Authorization": "AWS4-HMAC-SHA256 Credential=k/d/r/s3vectors/aws4_request"}, b"{}")
+            self.assertEqual((obs_json["http_status"], obs_json["content_type"], obs_json["error_type"],
+                              obs_json["body_format"], obs_json["body_type"], obs_json["has_xml_error"]),
+                             (400, "application/json", "ValidationException", "json", "ValidationException", False))
+            obs_xml = recovery._raw_http_probe(endpoint, "POST", "/ListVectorBuckets",
+                                               {"Authorization": "AWS4-HMAC-SHA256 Credential=k/d/r/s3/aws4_request"}, b"{}")
+            self.assertEqual((obs_xml["http_status"], obs_xml["content_type"], obs_xml["error_type"],
+                              obs_xml["body_format"], obs_xml["has_xml_error"]),
+                             (403, "application/xml", None, "xml", True))
+            obs_over = recovery._raw_http_probe(endpoint, "POST", "/PutVectors", {}, stream_size=2048)
+            self.assertEqual((obs_over["http_status"], obs_over["error_type"], obs_over["body_type"]),
+                             (400, "ValidationException", "ValidationException"))
+        finally:
+            srv.shutdown()
+            srv.server_close()

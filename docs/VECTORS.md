@@ -17,7 +17,8 @@ python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall prot
   protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence \
   protocol.vectors.test_activity protocol.vectors.test_faults protocol.vectors.test_recovery protocol.vectors.test_storage \
   protocol.vectors.test_interruptions protocol.vectors.test_quota_rankings protocol.vectors.test_accounts \
-  protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild protocol.vectors.test_index_release
+  protocol.vectors.test_maintenance_account protocol.vectors.test_cluster protocol.vectors.test_compaction \
+  protocol.vectors.test_rebuild protocol.vectors.test_index_release
 ```
 
 | Selection | Operation and pass criteria | Capacity and time to allow |
@@ -78,8 +79,8 @@ done
 | Qualification case | Prerequisites and checks |
 | --- | --- |
 | `vectors-concurrency` | Use one authorized account. Create the same bucket and index concurrently on different nodes. Each race requires one HTTP 200 and one 409. Compare both overlapping batches, a replay, and every legal state of a concurrent read, write and deletion. Reapply ENHANCED during writes and queries. Compute Euclidean rankings independently on each node, including equal distances and an empty filter result. |
-| `vectors-controls` | Configure the same SSE-S3 wrapping key on each node or use a working KMS. Check AES256 inheritance, two independently searchable text fields, selective field removal and a sibling index. Replace a tag-conditioned policy during a read. Check the complete document, effective permissions, untouched tags and original coordinates after each change. |
-| `vectors-sessions` | Use long-term credentials permitted to call STS AssumeRole. Six 900-second sessions exercise query-only, read-only, write-only, sibling index and tag-based grants. Check denied text and hybrid queries, configuration reads and mutations, a cursor transferred to a second reader, and revocation and restoration in the same session. Credentials expire automatically. The report uses a per-run digest of each temporary access key ID and excludes session tokens and secrets. |
+| `vectors-controls` | Configure the same SSE-S3 wrapping key on each node or use a working KMS. Check AES256 inheritance, two independently searchable text fields, selective field removal and a sibling index. Replace a tag-conditioned policy during a read. Reject public `Allow` bucket policies (403) and >20 KiB policies (400), and verify `s3vectors:VectorBucketTag/*`, `aws:RequestTag/*`, `aws:TagKeys`, `s3vectors:sseType` (including inherited AES256) and `s3vectors:kmsKeyArn` ABAC conditions. Check the complete document, effective permissions, untouched tags and original coordinates after each change. |
+| `vectors-sessions` | Use long-term credentials permitted to call STS AssumeRole. Scoped 900-second sessions exercise query-only, read-only, write-only, list-only, ABAC index-creator, sibling index and tag-based grants. Verify `ListVectors` with `returnData=True` or `returnMetadata=True` requires `s3vectors:GetVectors`, `CreateIndex` with `tags` requires `s3vectors:TagResource`, and `aws:RequestTag/*`, `aws:TagKeys` and `s3vectors:VectorBucketTag/*` govern index creation. Check denied text and hybrid queries, configuration reads and mutations, a cursor transferred to a second reader, and revocation and restoration in the same session. Credentials expire automatically. The report uses a per-run digest of each temporary access key ID and excludes session tokens and secrets. |
 | `vectors-rankings` | Shuffle 195 rows in three clusters with repeated coordinates and three outliers. At each of four stages, compare every row and eight exact Euclidean searches on all four nodes. Compare distances at float32 precision, check UTF-8 key ordering across tied cutoffs and continue a 137-neighbor query and an independent listing from the original snapshot after updates and deletions. |
 | `vectors-retirement` | Exercise bucket and index paging during creation and deletion. Add a text field to 4,097 rows, observe BUILDING, race a write with index deletion, then recreate the index and check for old rows, tags and text configuration. Race a fresh index creation with bucket deletion. Check either a usable index in the surviving bucket or rejection of the create, then reuse the bucket name and verify its new creation time. |
 
@@ -239,7 +240,11 @@ It uses no deployment endpoint. The command kills only the worker's initial proc
 build in progress. Each later process reuses the same four directories.
 
 1. With Vectors enabled, write an encrypted index, an ordinary S3 object and an Iceberg row. Verify that an
-   actual managed Lance object and its bucket listing are forbidden through S3. Store two distinct bucket policies.
+   actual managed Lance object and its bucket listing are forbidden through S3, and that ordinary S3
+   `CreateBucket` rejects both unallocated and allocated `rustfs-v-*` names with HTTP 400 `InvalidBucketName`.
+   Verify that `s3vectors`-scoped malformed SigV4 and >20 MiB requests return REST-JSON (`application/json` and
+   `x-amzn-errortype`) rather than S3 XML, and that an `Authorization` header with `s3` scope takes precedence over
+   a query `X-Amz-Credential` naming `s3vectors`. Store two distinct bucket policies.
 2. With Vectors disabled, require HTTP 503 for bucket lookup and listing. Read the S3 object, list the table
    bucket and reload the same Iceberg table, snapshot and rows.
 3. With Vectors enabled and KMS unavailable, require HTTP 503 for encrypted reads, queries, batch replacement
@@ -270,6 +275,34 @@ queries, writes and point reads remain forbidden. Deleting the policy removes bo
 An independent IAM grant on a third index must work before, during and after the policy change.
 Finally, the worker verifies all three indexes and removes the test users, policies and data. The report
 retains ten signed administration receipts under `checks.iam` and Vectors SDK receipts under `requests`.
+
+## Custom maintenance execution account and service accounts
+
+```bash
+python -m protocol.vectors.maintenance_account --binary "$RUSTFS_BINARY" > vectors-maintenance-account.json
+```
+
+`vectors-maintenance-account` starts four sequential private loopback processes over the same four temporary
+directories using fresh per-run credentials:
+
+1. `bootstrap`: creates a dedicated ordinary IAM maintenance user (`s3vectors:{Get,Put,Delete}Vectors`), a parent
+   IAM user, and a derived Service Account via Admin V5 (`POST /rustfs/admin/v5/serviceAccounts`). Verifies the
+   Service Account is allowed within the intersection of parent and inline bounds and denied outside either bound.
+   Verifies `PATCH /rustfs/admin/v5/configSections/s3vectors_maintenance` rejects invalid `enable` values (`400`),
+   literal `sys:vector-maintenance` (`400`), root credentials (`403`), derived Service Accounts (`403`), and
+   nonexistent users (`403`) without modifying the persisted defaults. Installs an explicit bucket-policy `Deny`
+   targeting the custom maintenance user.
+2. `custom-account`: restarts with `RUSTFS_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT` set to the custom IAM user.
+   Adds a text field and verifies the backfill remains `BUILDING` while the explicit `Deny` is in force, then lifts
+   the deny and verifies the field transitions to `ACTIVE` and serves BM25 text queries. Deletes and recreates the
+   same-named IAM user (rotating `sts_generation`), adds a second text field, and verifies the stale worker cannot
+   hijack or complete the build under the previous generation.
+3. `recreated-account`: restarts with the recreated user name so the worker binds the new `sts_generation`,
+   verifies the pending text build completes to `ACTIVE` and serves queries on both fields, then cleans up IAM and
+   vector resources.
+4. `invalid-env`: starts with `RUSTFS_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT=sys:vector-maintenance`, confirms
+   the vector data plane stays up, and verifies clean `SIGTERM` shutdown exits nonzero with
+   `catalog background shutdown failed` due to rejected maintenance worker admission.
 
 ## Interrupted requests and a lost success response
 

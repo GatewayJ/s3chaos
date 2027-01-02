@@ -43,13 +43,104 @@ class ConcurrentCatalog(Catalog):
         return reply
 
 
+def _resource_matches(pattern, arn):
+    return pattern == arn or (pattern.endswith("/*") and arn.startswith(pattern[:-1]))
+
+
+def _condition_matches(condition, context):
+    if not condition:
+        return True
+    for op, pairs in condition.items():
+        for key, expected in pairs.items():
+            actual = context.get(key)
+            if op in ("StringEquals", "ArnEquals"):
+                values = expected if isinstance(expected, list) else [expected]
+                if not actual or not any(v in values for v in actual):
+                    return False
+            elif op == "ForAllValues:StringEquals":
+                allowed = set(expected if isinstance(expected, list) else [expected])
+                if actual and not set(actual).issubset(allowed):
+                    return False
+            elif op == "Null":
+                want_null = str(expected).lower() == "true"
+                if bool(not actual) != want_null:
+                    return False
+            else:
+                return False
+    return True
+
+
+def _non_exact_principal(principal):
+    if principal == "*":
+        return True
+    if isinstance(principal, dict) and "AWS" in principal:
+        aws = principal["AWS"]
+        items = aws if isinstance(aws, list) else [aws]
+        return any(not isinstance(item, str) or not item or "*" in item or "?" in item for item in items)
+    return False
+
+
 class ControlsCatalog(ConcurrentCatalog):
     def __init__(self):
         super().__init__()
         self.tables = {}
 
+    def _abac_context(self, op, bucket_name, resource_arn, body, url):
+        ctx = {}
+        bucket_arn = f"arn:aws:s3vectors:us-east-1::bucket/{bucket_name}"
+        for k, v in self.tags.get(bucket_arn, {}).items():
+            ctx[f"s3vectors:VectorBucketTag/{k}"] = [v]
+        if resource_arn in self.tags:
+            for k, v in self.tags[resource_arn].items():
+                ctx[f"aws:ResourceTag/{k}"] = [v]
+        req_tags = body.get("tags") if op in ("CreateIndex", "CreateVectorBucket", "TagResource") else None
+        if req_tags:
+            ctx["aws:TagKeys"] = list(req_tags.keys())
+            for k, v in req_tags.items():
+                ctx[f"aws:RequestTag/{k}"] = [v]
+        if op == "UntagResource":
+            ctx["aws:TagKeys"] = parse_qs(url.query).get("tagKeys", [])
+        enc = body.get("encryptionConfiguration")
+        if enc:
+            ctx["s3vectors:sseType"] = [enc.get("sseType", "AES256")]
+            if "kmsKeyArn" in enc:
+                ctx["s3vectors:kmsKeyArn"] = [enc["kmsKeyArn"]]
+        elif op == "CreateIndex" and bucket_name in self.buckets:
+            b_enc = self.buckets[bucket_name].get("encryptionConfiguration")
+            if b_enc:
+                ctx["s3vectors:sseType"] = [b_enc.get("sseType", "AES256")]
+                if "kmsKeyArn" in b_enc:
+                    ctx["s3vectors:kmsKeyArn"] = [b_enc["kmsKeyArn"]]
+        return ctx
+
+    def _policy_denies(self, bucket_name, op, resource_arn, body, url):
+        bucket = self.buckets.get(bucket_name)
+        if not bucket or "policy" not in bucket:
+            return False
+        ctx = self._abac_context(op, bucket_name, resource_arn, body, url)
+        for rule in json.loads(bucket["policy"]).get("Statement", []):
+            if rule.get("Effect") != "Deny":
+                continue
+            actions = rule["Action"] if isinstance(rule["Action"], list) else [rule["Action"]]
+            if "s3vectors:" + op not in actions:
+                continue
+            resources = rule["Resource"] if isinstance(rule["Resource"], list) else [rule["Resource"]]
+            if any(_resource_matches(res, resource_arn) for res in resources) and _condition_matches(
+                    rule.get("Condition"), ctx):
+                return True
+        return False
+
     def execute(self, op, body, url):
         name = body.get("vectorBucketName")
+        if op == "PutVectorBucketPolicy":
+            raw = body.get("policy", "")
+            if len(raw.encode("utf-8")) > 20480:
+                return 400
+            doc = json.loads(raw)
+            if any(stmt.get("Effect") == "Allow" and _non_exact_principal(stmt.get("Principal"))
+                   for stmt in doc.get("Statement", [])):
+                return 403
+            return super().execute(op, body, url)
         if op == "CreateVectorBucket":
             result = super().execute(op, body, url)
             self.buckets[name]["encryptionConfiguration"] = body.get("encryptionConfiguration")
@@ -63,8 +154,11 @@ class ControlsCatalog(ConcurrentCatalog):
         if "indexName" not in body:
             return super().execute(op, body, url)
         index = body["indexName"]
+        index_arn = f"arn:aws:s3vectors:us-east-1::bucket/{name}/index/{index}"
         self.indexes = self.tables.get(index, {})
         if op == "CreateIndex":
+            if self._policy_denies(name, op, index_arn, body, url):
+                return 403
             result = super().execute(op, body, url)
             self.tables[index] = self.indexes
             self.indexes[name]["info"].update(creationTime="2026-01-01T00:00:00Z",
@@ -72,21 +166,12 @@ class ControlsCatalog(ConcurrentCatalog):
             return result
         if index not in self.tables:
             return 404
+        if self._policy_denies(name, op, index_arn, body, url):
+            return 403
         if op == "DeleteIndex":
             del self.tables[index]
         entry = self.indexes[name]
         info, rows = entry["info"], entry["rows"]
-        if "policy" in self.buckets[name]:
-            rule = json.loads(self.buckets[name]["policy"])["Statement"][0]
-            if rule["Resource"] == info["indexArn"] and "s3vectors:" + op in rule["Action"]:
-                if "Condition" not in rule or self.tags[info["indexArn"]].get("project") == "private":
-                    return 403
-                if op == "QueryVectors":
-                    original = self.buckets[name].pop("policy")
-                    try:
-                        return super().execute(op, body, url)
-                    finally:
-                        self.buckets[name]["policy"] = original
         if op == "UpdateMetadataConfiguration" and "delete" in body:
             metadata = info["metadataConfiguration"]
             metadata["textSearchConfigurations"] = [f for f in metadata["textSearchConfigurations"]
@@ -100,19 +185,28 @@ class ControlsCatalog(ConcurrentCatalog):
             return dict(distanceMetric="euclidean",
                         vectors=[dict(key=row["key"], metadata=row["metadata"], scores=score)
                                  for row in rows.values() if row["metadata"][field] == "river"])
-        return super().execute(op, body, url)
+        saved_policy = self.buckets[name].pop("policy", None) if name in self.buckets else None
+        try:
+            return super().execute(op, body, url)
+        finally:
+            if saved_policy is not None and name in self.buckets:
+                self.buckets[name]["policy"] = saved_policy
 
 
 class SessionsCatalog(ControlsCatalog):
     def __init__(self):
         super().__init__()
         self.claims = {}
+        self.statements = {}
         self.who = None
 
     def issue(self, request, **kwargs):
         fields = parse_qs(request.body)
         role = fields["RoleSessionName"][0].removeprefix("vectors-")
-        self.claims[role] = json.loads(fields["Policy"][0])["Statement"][0]
+        statements = json.loads(fields["Policy"][0])["Statement"]
+        self.claims[role] = statements[0]
+        if hasattr(self, "statements"):
+            self.statements[role] = statements
         expires = (datetime.now(timezone.utc) + timedelta(seconds=900)).isoformat()
         body = (f"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>access-{role}</AccessKeyId>"
                 f"<SecretAccessKey>private-credential</SecretAccessKey><SessionToken>session-token</SessionToken>"
@@ -140,22 +234,60 @@ class SessionsCatalog(ControlsCatalog):
             client.meta.events.register_last("before-call.s3vectors", session)
         return client
 
+    def _session_allows(self, statements, action, resource_arn, ctx):
+        for stmt in statements:
+            if stmt.get("Effect") != "Allow":
+                continue
+            actions = stmt["Action"] if isinstance(stmt["Action"], list) else [stmt["Action"]]
+            if action not in actions:
+                continue
+            resources = stmt["Resource"] if isinstance(stmt["Resource"], list) else [stmt["Resource"]]
+            if any(_resource_matches(res, resource_arn) for res in resources) and _condition_matches(
+                    stmt.get("Condition"), ctx):
+                return True
+        return False
+
     def execute(self, op, body, url):
         if not self.who:
             return super().execute(op, body, url)
-        grant = self.claims[self.who]
-        if "s3vectors:" + op not in grant["Action"] or not grant["Resource"].endswith("/" + body.get("indexName", "")):
-            return 403
-        if self.who == "tagged" and self.tags[grant["Resource"]].get("project") != "research":
-            return 403
-        if op == "QueryVectors" and "s3vectors:GetVectors" not in grant["Action"] and (
-                body.get("returnMetadata") or body.get("queryTexts")):
+        statements = self.statements[self.who]
+        name = body.get("vectorBucketName", "")
+        index = body.get("indexName", "")
+        arn = body.get("indexArn", unquote(url.path[6:]) if url.path.startswith("/tags/") else "")
+        if "/index/" in arn:
+            name, index = arn.split(":bucket/")[1].split("/index/")
+            resource_arn = arn
+        elif name and index:
+            resource_arn = f"arn:aws:s3vectors:us-east-1::bucket/{name}/index/{index}"
+        elif name:
+            resource_arn = f"arn:aws:s3vectors:us-east-1::bucket/{name}"
+        else:
+            resource_arn = ""
+        required = ["s3vectors:" + op]
+        if op == "QueryVectors" and (body.get("returnMetadata") or body.get("queryTexts") or body.get("filter")):
+            required.append("s3vectors:GetVectors")
+        if op == "ListVectors" and (body.get("returnData") or body.get("returnMetadata")):
+            required.append("s3vectors:GetVectors")
+        if op == "CreateIndex" and body.get("tags"):
+            required.append("s3vectors:TagResource")
+        ctx = self._abac_context(op, name, resource_arn, body, url)
+        if not all(self._session_allows(statements, act, resource_arn, ctx) for act in required):
             return 403
         reply = super().execute(op, body, url)
         if isinstance(reply, dict) and op == "QueryVectors" and not body.get("returnMetadata"):
             for row in reply["vectors"]:
-                del row["metadata"]
-        if op == "ListVectors" and body["maxResults"] == 1:
+                row.pop("metadata", None)
+        if isinstance(reply, dict) and op == "ListVectors":
+            rows = []
+            for row in reply["vectors"]:
+                item = {"key": row["key"]}
+                if body.get("returnData"):
+                    item["data"] = row["data"]
+                if body.get("returnMetadata"):
+                    item["metadata"] = row["metadata"]
+                rows.append(item)
+            reply["vectors"] = rows
+        if op == "ListVectors" and body.get("maxResults") == 1:
             if "nextToken" not in body:
                 return dict(vectors=reply["vectors"][:1], nextToken="private-cursor")
             if self.who != "read":
@@ -290,11 +422,20 @@ class ActivityTests(unittest.TestCase):
         result = archive(controls, backend)
         self.assert_archive(controls, result)
         self.assertEqual((backend.buckets, backend.tables, backend.tags), ({}, {}, {}))
+        self.assertEqual(len(controls.oversized_policy("arn:aws:s3vectors:us-east-1::bucket/b/index/i").encode()), 20481)
         for name in ("bucket-1", "created-other", "new-tag", "remaining-tags-2", "policy-0", "replace-and-read",
-                     "title-still-active", "retained-fields-1", "survivor-1-get"):
+                     "title-still-active", "retained-fields-1", "survivor-1-get", "policy-unchanged",
+                     "bucket-tag-allowed", "untag-cleaned"):
             with self.subTest(name=name):
                 changed = deepcopy(result)
                 changed["checks"][name]["result"][-1]["response"] = {}
+                self.assertFalse(controls.complete(changed))
+        for rejected in ("reject-public-star", "reject-public-aws-star", "reject-public-wildcard",
+                         "reject-oversized-policy", "bucket-tag-denied", "denied-request-tag",
+                         "denied-untag-key", "denied-inherited-sse", "denied-kms-arn"):
+            with self.subTest(rejected=rejected):
+                changed = deepcopy(result)
+                changed["checks"][rejected]["result"][0]["http_status"] = 200
                 self.assertFalse(controls.complete(changed))
         changed = deepcopy(result)
         event = next(r for r in changed["requests"] if r["operation"] == "UntagResource")
@@ -315,6 +456,19 @@ class ActivityTests(unittest.TestCase):
                 event["session_id"] = "a"*64
                 self.assertFalse(sessions.complete(result))
                 event["session_id"] = original
+        changed = deepcopy(result)
+        changed["checks"]["list-keys-only"]["result"][0]["response"]["vectors"][0]["metadata"] = {"leaked": True}
+        self.assertFalse(sessions.complete(changed))
+        for denied in ("list-denied-data", "list-denied-meta", "list-denied-both",
+                       "create-missing-tag-perm", "create-wrong-bucket-tag",
+                       "create-wrong-req-tag", "create-extra-tag-key"):
+            with self.subTest(denied=denied):
+                changed = deepcopy(result)
+                changed["checks"][denied]["result"][0]["http_status"] = 200
+                self.assertFalse(sessions.complete(changed))
+        changed = deepcopy(result)
+        changed["checks"]["create-abac-ok"]["result"][0]["response"]["indexArn"] = "arn:wrong"
+        self.assertFalse(sessions.complete(changed))
         changed = deepcopy(result)
         first, second = [e for e in changed["requests"] if e["operation"] == "AssumeRole"][:2]
         second["issued_session"] = first["issued_session"]

@@ -16,6 +16,7 @@ CASE = "vectors-controls"
 PREFIX = "s3chaos-vc-"
 ENCRYPTION = dict(sseType="AES256")
 TAG = "project"
+KMS_DENIED_ARN = "arn:aws:kms:us-east-1:123456789012:key/s3chaos-abac-denied"
 TITLE = {"metadataKey": "title"}
 FIELDS = [FIELD, TITLE]
 ROWS = [dict(vector("shared", [3.0, 0.0], "primary"), metadata={"title": "river", "body": "cedar"}),
@@ -68,6 +69,76 @@ def check_tags(a, phase, node, resource, value=None):
             "Resource tags crossed an ownership boundary", phase=phase)
 
 
+def oversized_policy(arn):
+    base = policy(arn, ["QueryVectors"])
+    base["Statement"][0]["Sid"] = ""
+    skeleton = json.dumps(base, separators=(",", ":"))
+    pad = 20481 - len(skeleton.encode())
+    require(pad > 0, "Oversized policy base already exceeded 20 KiB")
+    base["Statement"][0]["Sid"] = "a" * pad
+    document = json.dumps(base, separators=(",", ":"))
+    require(len(document.encode()) == 20481, "Wrong oversized policy byte length")
+    return document
+
+
+def policy_security(a, parent, arn, current):
+    for label, principal in (("public-star", "*"), ("public-aws-star", {"AWS": "*"}),
+                             ("public-wildcard", {"AWS": "user-*"})):
+        public = dict(Version="2012-10-17", Statement=[dict(
+            Effect="Allow", Principal=principal, Action=["s3vectors:GetIndex"], Resource=arn)])
+        a.call(f"reject-{label}", 0, "PutVectorBucketPolicy", dict(parent, policy=json.dumps(public)), 403)
+    a.call("reject-oversized-policy", 1, "PutVectorBucketPolicy", dict(parent, policy=oversized_policy(arn)), 400)
+    require(json.loads(a.call("policy-unchanged", 2, "GetVectorBucketPolicy", parent)["policy"]) == current,
+            "Rejected bucket policy modified the stored document")
+
+
+def abac_conditions(a, parent, target, bucket, index):
+    arn = index["arn"]
+    bucket_arn = bucket["arn"]
+    # s3vectors:VectorBucketTag/* denies on current bucket tag, then allows after tag change.
+    by_bucket_tag = policy(arn, ["QueryVectors"])
+    by_bucket_tag["Statement"][0]["Condition"] = {"StringEquals": {"s3vectors:VectorBucketTag/project": "bucket"}}
+    a.call("bucket-tag-policy", 0, "PutVectorBucketPolicy", dict(parent, policy=json.dumps(by_bucket_tag)))
+    a.call("bucket-tag-denied", 1, "QueryVectors", target | PROBE, 403)
+    a.call("bucket-tag-open", 2, "TagResource", dict(resourceArn=bucket_arn, tags={TAG: "open"}))
+    check_tags(a, "bucket-tag-opened", 3, bucket, "open")
+    ranked(a.call("bucket-tag-allowed", 0, "QueryVectors", target | PROBE), EXPECTED)
+    a.call("bucket-tag-restore", 1, "TagResource", dict(resourceArn=bucket_arn, tags={TAG: "bucket"}))
+    check_tags(a, "bucket-tag-restored", 2, bucket, "bucket")
+    # aws:RequestTag/* and aws:TagKeys on TagResource and UntagResource.
+    tag_guard = dict(Version="2012-10-17", Statement=[
+        dict(Effect="Deny", Principal="*", Action=["s3vectors:TagResource"], Resource=arn,
+             Condition={"StringEquals": {"aws:RequestTag/restricted": "yes"}}),
+        dict(Effect="Deny", Principal="*", Action=["s3vectors:UntagResource"], Resource=arn,
+             Condition={"ForAllValues:StringEquals": {"aws:TagKeys": ["protected"]}, "Null": {"aws:TagKeys": "false"}}),
+    ])
+    a.call("request-tag-policy", 2, "PutVectorBucketPolicy", dict(parent, policy=json.dumps(tag_guard)))
+    a.call("denied-request-tag", 3, "TagResource", dict(resourceArn=arn, tags={"restricted": "yes"}), 403)
+    a.call("allowed-request-tag", 0, "TagResource", dict(resourceArn=arn, tags={"protected": "keep"}))
+    a.call("denied-untag-key", 1, "UntagResource", dict(resourceArn=arn, tagKeys=["protected"]), 403)
+    a.call("clear-tag-guard", 2, "DeleteVectorBucketPolicy", parent)
+    a.call("allowed-untag-key", 3, "UntagResource", dict(resourceArn=arn, tagKeys=["protected"]))
+    check_tags(a, "untag-cleaned", 0, index)
+    # s3vectors:sseType (including inherited bucket AES256) and s3vectors:kmsKeyArn on CreateIndex.
+    index_pattern = bucket_arn + "/index/*"
+    sse_guard = dict(Version="2012-10-17", Statement=[
+        dict(Effect="Deny", Principal="*", Action=["s3vectors:CreateIndex"], Resource=index_pattern,
+             Condition={"StringEquals": {"s3vectors:sseType": "AES256"}}),
+        dict(Effect="Deny", Principal="*", Action=["s3vectors:CreateIndex"], Resource=index_pattern,
+             Condition={"StringEquals": {"s3vectors:sseType": "aws:kms"},
+                        "ArnEquals": {"s3vectors:kmsKeyArn": KMS_DENIED_ARN}}),
+    ])
+    a.call("sse-condition-policy", 0, "PutVectorBucketPolicy", dict(parent, policy=json.dumps(sse_guard)))
+    base_create = dict(parent, dataType="float32", dimension=2, distanceMetric="euclidean")
+    a.call("denied-inherited-sse", 1, "CreateIndex", dict(base_create, indexName="inherited-denied"), 403)
+    a.call("absent-inherited-sse", 2, "GetIndex", dict(parent, indexName="inherited-denied"), 404)
+    a.call("denied-kms-arn", 3, "CreateIndex", dict(
+        base_create, indexName="kms-denied",
+        encryptionConfiguration=dict(sseType="aws:kms", kmsKeyArn=KMS_DENIED_ARN)), 403)
+    a.call("absent-kms-arn", 0, "GetIndex", dict(parent, indexName="kms-denied"), 404)
+    a.call("clear-sse-guard", 1, "DeleteVectorBucketPolicy", parent)
+
+
 def policies(a, parent, target, bucket, index, peer):
     arn = index["arn"]
     for n, (resource, tag) in enumerate(((bucket, "bucket"), (index, "public"), (peer, "peer"))):
@@ -76,6 +147,7 @@ def policies(a, parent, target, bucket, index, peer):
     restricted = policy(arn, ["QueryVectors"])
     restricted["Statement"][0]["Condition"] = {"StringEquals": {"aws:ResourceTag/project": "private"}}
     a.call("tag-policy", 0, "PutVectorBucketPolicy", dict(parent, policy=json.dumps(restricted)))
+    policy_security(a, parent, arn, restricted)
     ranked(a.call("initial-query", 3, "QueryVectors", target | PROBE), EXPECTED)
     a.call("replace-tag", 1, "TagResource", dict(resourceArn=arn, tags={TAG: "private"}))
     check_tags(a, "new-tag", 0, index, "private")
@@ -109,6 +181,7 @@ def policies(a, parent, target, bucket, index, peer):
     a.call("new-rule", 0, "DeleteVectors", dict(target, keys=["shared"]), 403)
     ranked(a.call("previous-rule-cleared", 1, "QueryVectors", target | PROBE), EXPECTED)
     a.call("clear-rules", 2, "DeleteVectorBucketPolicy", parent)
+    abac_conditions(a, parent, target, bucket, index)
 
 
 def exercise(a):

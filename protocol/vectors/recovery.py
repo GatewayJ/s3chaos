@@ -137,15 +137,17 @@ class PrivateServer:
         if label != "kms-offline":
             settings.update(RUSTFS_KMS_ENABLE="true", RUSTFS_KMS_BACKEND="static",
                             RUSTFS_KMS_STATIC_SECRET_KEY="default:" + self.key)
-        if self.report["case"] == "vectors-accounts":
+        if self.report["case"] in ("vectors-accounts", "vectors-maintenance-account"):
             from protocol.s3.restart import management_settings
-            self.iam_settings = management_settings([self.endpoint.removeprefix("http://")])
+            if not hasattr(self, "iam_settings"):
+                self.iam_settings = management_settings([self.endpoint.removeprefix("http://")])
             settings.update(self.iam_settings)
         settings.update(settings_override or {})
         self.launched_ns = time.time_ns()
         entry = dict(phase=label, request_start=len(self.report["requests"]), start_ns=self.launched_ns)
         stderr = subprocess.DEVNULL
-        if self.report["case"] in ("vectors-index-release", "vectors-storage", "vectors-expiration", "vectors-session-retention"):
+        if self.report["case"] in ("vectors-index-release", "vectors-storage", "vectors-expiration",
+                                   "vectors-session-retention", "vectors-maintenance-account"):
             stderr = self.stack.enter_context((self.root / "rustfs.stderr").open("wb"))
         self.process = self.stack.enter_context(server(self.binary, self.root, self.endpoint.removeprefix("http://"),
                                                        self.disks, settings, stderr=stderr))
@@ -239,6 +241,7 @@ def control(a, host, phase):
 
 def storage_isolation(a, host):
     """Resolve a real data object only inside this worker's private disks."""
+    reserved = "rustfs-v-" + a.name[-12:]
     if host:
         from botocore.exceptions import ClientError
         from fault.recovery_data import client
@@ -250,28 +253,167 @@ def storage_isolation(a, host):
         physical, key = path.parts[0], Path(*path.parts[1:-1]).as_posix()
         observations = {}
         with closing(client("s3", host.endpoint)) as s3:
-            for op in ("list_objects_v2", "get_object"):
-                args = {"Bucket": physical}
-                if op == "get_object":
-                    args["Key"] = key
+            for label, op, args in (("list_objects_v2", "list_objects_v2", {"Bucket": physical}),
+                                    ("get_object", "get_object", {"Bucket": physical, "Key": key}),
+                                    ("create_bucket_reserved", "create_bucket", {"Bucket": reserved}),
+                                    ("create_bucket_physical", "create_bucket", {"Bucket": physical})):
                 try:
                     value = getattr(s3, op)(**args)
                 except ClientError as exc:
-                    observations[op] = response_evidence(exc.response)
+                    observations[label] = response_evidence(exc.response)
                 else:
                     if "Body" in value:
                         value["Body"].close()
-                    require(False, "Ordinary S3 exposed vector resources", operation=op)
-        result = dict(physical=physical, key=key, probes=observations)
+                    require(False, "Ordinary S3 exposed or allocated reserved vector bucket", operation=label)
+        result = dict(physical=physical, key=key, reserved=reserved, probes=observations)
     else:
         result = a.data["checks"]["storage-isolation"]["result"]
+    probes = result["probes"]
     require(re.fullmatch(PATTERN, result["physical"]) and result["key"].endswith(".lance")
-            and set(result["probes"]) == {"list_objects_v2", "get_object"}
-            and all(v["http_status"] == 403 and v["error_code"] == "AccessDenied" and v["request_id"]
-                    for v in result["probes"].values()), "Ordinary S3 did not reject the managed vector bucket")
+            and result["reserved"] == reserved
+            and set(probes) == {"list_objects_v2", "get_object", "create_bucket_reserved", "create_bucket_physical"}
+            and all(probes[op]["http_status"] == 403 and probes[op]["error_code"] == "AccessDenied"
+                    and probes[op]["request_id"] for op in ("list_objects_v2", "get_object"))
+            and all(probes[op]["http_status"] == 400 and probes[op]["error_code"] == "InvalidBucketName"
+                    and probes[op]["request_id"] for op in ("create_bucket_reserved", "create_bucket_physical")),
+            "Ordinary S3 did not reject the managed vector bucket or reserved prefix")
     a.checks["storage-isolation"] = dict(status="passed", result=result)
     if host:
         a.data["checks"]["storage-isolation"] = a.checks["storage-isolation"]
+
+
+OVERSIZED_BODY_BYTES = 20 * 1024 * 1024 + 1
+
+
+def _raw_http_probe(endpoint, method, path, headers, body=b"", *, stream_size=0):
+    import http.client
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(endpoint)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=20)
+    try:
+        conn.putrequest(method, path)
+        for name, value in headers.items():
+            conn.putheader(name, value)
+        total = stream_size if stream_size else len(body)
+        if not any(k.lower() == "content-length" for k in headers):
+            conn.putheader("Content-Length", str(total))
+        conn.endheaders()
+        if stream_size:
+            chunk = b" " * 65536
+            remaining = stream_size
+            try:
+                while remaining > 0:
+                    piece = chunk if remaining >= len(chunk) else b" " * remaining
+                    conn.send(piece)
+                    remaining -= len(piece)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+        elif body:
+            conn.send(body)
+        response = conn.getresponse()
+        raw = response.read(65536)
+        ctype = (response.getheader("content-type") or "").split(";", 1)[0].strip().lower()
+        errtype = response.getheader("x-amzn-errortype")
+        rid = response.getheader("x-amz-request-id") or response.getheader("x-amzn-requestid")
+        body_format, body_type, has_message, has_xml = "other", None, False, False
+        text = raw.decode("utf-8", errors="replace").lstrip()
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict):
+                body_format = "json"
+                body_type = doc.get("__type")
+                has_message = isinstance(doc.get("message"), str) and bool(doc["message"])
+        except ValueError:
+            if "<Error>" in text or text.startswith("<?xml"):
+                body_format = "xml"
+                has_xml = "<Error>" in text
+        return dict(http_status=response.status, content_type=ctype, error_type=errtype,
+                    request_id=rid, body_format=body_format, body_type=body_type,
+                    has_message=has_message, has_xml_error=has_xml)
+    finally:
+        conn.close()
+
+
+def gateway_errors(a, host):
+    """Verify s3vectors REST-JSON error bridge, 20 MiB body limit and Authorization scope precedence."""
+    label = "gateway-errors"
+    if host:
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+
+        query_vec = "X-Amz-Credential=BADKEY%2F20260101%2Fus-east-1%2Fs3vectors%2Faws4_request"
+        bad_vec_auth = "AWS4-HMAC-SHA256 Credential=BADKEY/20260101/us-east-1/s3vectors/aws4_request, SignedHeaders=host, Signature=00"
+        bad_s3_auth = "AWS4-HMAC-SHA256 Credential=BADKEY/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
+
+        # Compute exact SHA-256 of 20 MiB + 1 spaces without retaining a 20 MiB buffer in memory.
+        hasher = hashlib.sha256()
+        block = b" " * 65536
+        rem = OVERSIZED_BODY_BYTES
+        while rem > 0:
+            hasher.update(block if rem >= len(block) else b" " * rem)
+            rem -= min(rem, len(block))
+        payload_hash = hasher.hexdigest()
+        class _HashedSigV4(SigV4Auth):
+            def payload(self, request):
+                return payload_hash
+
+        creds = Credentials(os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"])
+        signed_req = AWSRequest(
+            method="POST", url=host.endpoint + "/PutVectors",
+            headers={"Content-Type": "application/json", "Content-Length": str(OVERSIZED_BODY_BYTES),
+                     "X-Amz-Content-SHA256": payload_hash},
+        )
+        _HashedSigV4(creds, "s3vectors", REGION).add_auth(signed_req)
+        oversized_headers = {k: v for k, v in signed_req.headers.items()}
+
+        probes = {
+            "malformed_sigv4": _raw_http_probe(
+                host.endpoint, "POST", "/ListVectorBuckets",
+                {"Content-Type": "application/json", "Authorization": bad_vec_auth}, b"{}",
+            ),
+            "oversized_payload": _raw_http_probe(
+                host.endpoint, "POST", "/PutVectors", oversized_headers, stream_size=OVERSIZED_BODY_BYTES,
+            ),
+            "header_precedence_s3": _raw_http_probe(
+                host.endpoint, "POST", "/ListVectorBuckets?" + query_vec,
+                {"Content-Type": "application/json", "Authorization": bad_s3_auth}, b"{}",
+            ),
+            "query_scope_s3vectors": _raw_http_probe(
+                host.endpoint, "POST", "/ListVectorBuckets?" + query_vec,
+                {"Content-Type": "application/json"}, b"{}",
+            ),
+        }
+        result = dict(oversized_bytes=OVERSIZED_BODY_BYTES, probes=probes)
+        a.data["checks"][label] = dict(status="failed", result=result)
+    else:
+        result = a.data["checks"][label]["result"]
+    probes = result["probes"]
+    require(result["oversized_bytes"] == OVERSIZED_BODY_BYTES
+            and set(probes) == {"malformed_sigv4", "oversized_payload", "header_precedence_s3", "query_scope_s3vectors"},
+            "Missing gateway error bridge probes")
+    for name in ("malformed_sigv4", "query_scope_s3vectors"):
+        obs = probes[name]
+        require(obs["http_status"] in (400, 403) and obs["content_type"] == "application/json"
+                and isinstance(obs["error_type"], str) and bool(obs["error_type"])
+                and obs["body_format"] == "json" and obs["has_message"] is True
+                and obs["has_xml_error"] is False and bool(obs["request_id"]),
+                "s3vectors early refusal did not return REST-JSON with x-amzn-errortype", probe=name)
+    over = probes["oversized_payload"]
+    require(over["http_status"] == 400 and over["content_type"] == "application/json"
+            and over["error_type"] == "ValidationException" and over["body_format"] == "json"
+            and over["body_type"] == "ValidationException" and over["has_message"] is True
+            and over["has_xml_error"] is False and bool(over["request_id"]),
+            "Oversized s3vectors payload did not return 400 ValidationException JSON")
+    prec = probes["header_precedence_s3"]
+    require(prec["http_status"] in (400, 403) and prec["content_type"] == "application/xml"
+            and prec["error_type"] is None and prec["body_format"] == "xml"
+            and prec["has_xml_error"] is True and bool(prec["request_id"]),
+            "Authorization s3 header did not take precedence over s3vectors query credential")
+    a.checks[label] = dict(status="passed", result=result)
+    if host:
+        a.data["checks"][label] = a.checks[label]
 
 
 def check_boundaries(a, host):
@@ -417,6 +559,7 @@ def exercise(a, host=None):
         snapshot(a, "protected", secure, {"private": SECURE}, ["private", "extra"], (0,))
         control(a, host, "initial")
         storage_isolation(a, host)
+        gateway_errors(a, host)
         check_boundaries(a, host)
         # Stage independent policies before the interrupted build. Neither restricts the build operation.
         cached_config(a, "before", [first, sealed])

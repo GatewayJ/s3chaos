@@ -331,6 +331,20 @@ time.sleep(5)
             del os.environ["RUSTFS_BINARY"]
             self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
 
+    def test_private_maintenance_account_requires_only_binary_and_explicit_selection(self):
+        case = self.cases["vectors-maintenance-account"]
+        self.assertEqual(case["env"], ["RUSTFS_BINARY"])
+        self.assertEqual(case["packages"], ["boto3", "requests"])
+        self.assertTrue(case.get("explicit"))
+        self.assertNotIn(case, q.selected(self.cases, "vectors"))
+        self.assertEqual(q.selected(self.cases, case=case["id"]), [case])
+        with patch.dict(os.environ, {"RUSTFS_BINARY": sys.executable}, clear=True):
+            self.assertEqual(q.prerequisites(case), [])
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.vectors.maintenance_account", "--binary", sys.executable])
+            del os.environ["RUSTFS_BINARY"]
+            self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
+
     def test_browser_and_external_clients_have_isolated_workers(self):
         for key, module, nodes in (("s3-browser-cors", "browser", 1), ("s3-interoperability", "interoperability", 4)):
             case = self.cases[key]
