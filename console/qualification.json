@@ -169,7 +169,8 @@
     "tools": [],
     "runner": "stdout",
     "cases": [
-      {"id": "vectors-query-recovery", "goal": "Continue scored text and hybrid queries across a process restart, policy changes and resource recreation.", "command": "python -m protocol.vectors.query_recovery --binary \"$RUSTFS_BINARY\"", "minutes": 12, "profile": "extended", "env": [], "explicit": true}
+      {"id": "vectors-query-recovery", "goal": "Continue scored text and hybrid queries across a process restart, policy changes and resource recreation.", "command": "python -m protocol.vectors.query_recovery --binary \"$RUSTFS_BINARY\"", "minutes": 12, "profile": "extended", "env": [], "explicit": true},
+      {"id": "vectors-admin-v5", "goal": "Verify Admin V5 vector key checks, query-by-key pagination and authorization, bucketSummaries kind filtering and consoleVectors routes.", "command": "python -m protocol.vectors.admin_v5 --binary \"$RUSTFS_BINARY\"", "minutes": 10, "profile": "extended", "env": [], "packages": ["requests"], "explicit": true, "resources": "An executable RustFS binary and temporary data directories.", "cleanup": "Stop the isolated process and remove its temporary test data."}
     ]
   },
   {

@@ -331,6 +331,17 @@ time.sleep(5)
             del os.environ["RUSTFS_BINARY"]
             self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
 
+    def test_private_admin_v5_generates_its_own_credentials(self):
+        case = self.cases["vectors-admin-v5"]
+        self.assertEqual(case["env"], ["RUSTFS_BINARY"])
+        self.assertEqual(case["packages"], ["boto3", "requests"])
+        with patch.dict(os.environ, {"RUSTFS_BINARY": sys.executable}, clear=True):
+            self.assertEqual(q.prerequisites(case), [])
+            self.assertEqual(q.command(case, Path("run")),
+                             [sys.executable, "-m", "protocol.vectors.admin_v5", "--binary", sys.executable])
+            del os.environ["RUSTFS_BINARY"]
+            self.assertEqual(q.prerequisites(case), ["RUSTFS_BINARY"])
+
     def test_browser_and_external_clients_have_isolated_workers(self):
         for key, module, nodes in (("s3-browser-cors", "browser", 1), ("s3-interoperability", "interoperability", 4)):
             case = self.cases[key]

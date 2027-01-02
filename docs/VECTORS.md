@@ -17,7 +17,8 @@ python -m unittest protocol.vectors.test_smoke protocol.vectors.test_recall prot
   protocol.vectors.test_qualification protocol.vectors.test_quality protocol.vectors.test_lance_evidence \
   protocol.vectors.test_activity protocol.vectors.test_faults protocol.vectors.test_recovery protocol.vectors.test_storage \
   protocol.vectors.test_interruptions protocol.vectors.test_quota_rankings protocol.vectors.test_accounts \
-  protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild protocol.vectors.test_index_release
+  protocol.vectors.test_cluster protocol.vectors.test_compaction protocol.vectors.test_rebuild \
+  protocol.vectors.test_index_release protocol.vectors.test_admin_v5
 ```
 
 | Selection | Operation and pass criteria | Capacity and time to allow |
@@ -270,6 +271,45 @@ queries, writes and point reads remain forbidden. Deleting the policy removes bo
 An independent IAM grant on a third index must work before, during and after the policy change.
 Finally, the worker verifies all three indexes and removes the test users, policies and data. The report
 retains ten signed administration receipts under `checks.iam` and Vectors SDK receipts under `requests`.
+
+## Admin V5 vector endpoints, bucketSummaries and consoleVectors
+
+```bash
+python -m protocol.vectors.admin_v5 --binary "$RUSTFS_BINARY" > vectors-admin-v5.json
+```
+
+`vectors-admin-v5` starts a private loopback RustFS process with a dedicated management listener
+(`RUSTFS_CONSOLE_ADDRESS` and `RUSTFS_ADMIN_LEGACY_ON_S3=false`), creates an ordinary S3 bucket,
+two temporary vector buckets, an index with an active text field and three scoped IAM users
+(`reader` with `GetVectors`, `query_only` with `QueryVectors`, and `both` with both actions plus
+bucket listing and lookup).
+
+- **Capabilities and `GET /rustfs/admin/v5/bucketSummaries`**: verifies `BUCKET_KIND_FILTER` and
+  the vector admin methods in `/rustfs/admin/v5/apiCapabilities`; pages `kind=VECTOR` with `prefix`,
+  `pageSize` and `pageToken`, checks `kind=VECTOR`, `arn` and RFC 3339 `createTime`, rejects forged
+  tokens with `INVALID_PAGE_TOKEN`, verifies IAM authorization on `kind=VECTOR`, confirms
+  `kind=GENERAL` includes the ordinary bucket while excluding vector buckets and physical volumes,
+  and rejects invalid selector combinations (`prefix` with `GENERAL`, `view=CATALOG` or `filter` or
+  descending `orderBy` with `VECTOR`, unknown or duplicate parameters).
+- **`POST /rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys`**:
+  verifies mixed present/absent batches and a 500-key batch preserving exact input order, rejects
+  empty, duplicate (including Unicode-escaped), >500-key, unknown-field and query-parameter requests
+  with HTTP 400, verifies HTTP 404 for absent buckets/indexes, and checks `s3vectors:GetVectors`
+  IAM and bucket-policy authorization (returning HTTP 403 before existence checks).
+- **`POST /rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey`**:
+  exercises vector-only, metadata-filtered and hybrid (`text: {metadataKey, text}`) queries without
+  transmitting source coordinates, verifies `matches`, `distanceMetric`, `bm25`/`fused` and
+  `returnMetadata=true|false`, walks multi-page `QueryCursor` continuations, verifies tampered tokens,
+  scope changes and post-mutation invalidation (`INVALID_PAGE_TOKEN`), enforces dual authorization
+  requiring both `s3vectors:QueryVectors` and `s3vectors:GetVectors`, and rejects empty filters,
+  duplicate JSON keys, >32 filter nesting depth, unknown fields, non-finite numbers and query parameters.
+- **Management listener `/rustfs/admin/consoleVectors/*`**: smoke-verifies signed management calls
+  for `GetVectorBucket`, `GetIndex`, `TagResource`, `ListTagsForResource` and `UntagResource`
+  (including IAM denial and rejection of unexpected query parameters) and reconciles the final
+  tags through the native SDK before cleanup.
+
+The offline inspector replays every SDK receipt, IAM setup/teardown probe and management call digest
+while keeping secrets and opaque pagination tokens out of the saved report.
 
 ## Interrupted requests and a lost success response
 
